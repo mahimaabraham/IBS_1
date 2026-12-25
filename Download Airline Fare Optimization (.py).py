@@ -1,44 +1,48 @@
-from __future__ import annotations
+"""Educational airline pricing proof of concept.
 
+Synthetic, non-overlapping 5-day booking periods are used for training.
+XGBoost predicts latent bookings; a separate discrete fare search selects
+between Rs 9,000, Rs 10,000 and Rs 11,000. No real airline results are claimed.
+
+Install: pip install numpy pandas scikit-learn xgboost
+Run: python airline_price_recommendation.py
+"""
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
-from sklearn.dummy import DummyRegressor
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, GridSearchCV
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.model_selection import GroupShuffleSplit
 from xgboost import XGBRegressor
 
 SEED = 42
-CANDIDATE_FARES = (9000, 10000, 11000)
+FARES = (9000, 10000, 11000)
 FEATURES = ["days_left", "seats_left", "is_weekend", "competitor_fare", "price"]
+PERIOD_DAYS = 5
 
 
-# ============================================================================
-# 1. Make sample flight data
-# ============================================================================
-def make_synthetic_data(n_flights: int = 350, snapshots: int = 5) -> pd.DataFrame:
-    """Make example flights. Keep demand and actual bookings separate."""
+def make_synthetic_data(n_flights=350, periods=5):
+    """One row = one non-overlapping five-day booking period for one flight."""
     rng = np.random.default_rng(SEED)
     rows = []
     for flight_id in range(n_flights):
-        route_multiplier = rng.uniform(0.75, 1.35)
+        route_factor = rng.uniform(0.75, 1.35)
         competitor_fare = int(rng.choice([9500, 10000, 10500, 11000]))
         is_weekend = int(rng.integers(0, 2))
-        seats_left = int(rng.integers(18, 145))
-        for step in range(snapshots):
-            days_left = max(1, 29 - 5 * step + int(rng.integers(-2, 3)))
-            price = int(rng.choice(CANDIDATE_FARES))
-            # Higher fares usually mean fewer bookings in this example.
-            price_slope = 0.0012 if days_left <= 7 else 0.0028
-            expected_demand = (
-                10 * route_multiplier
-                - price_slope * (price - 10000)
-                - 0.0015 * (price - competitor_fare)
-                + 1.8 * is_weekend
-                + 0.08 * days_left
+        seats_left = int(rng.integers(40, 145))
+        for period in range(periods):
+            if seats_left == 0:
+                break
+            days_left = 25 - PERIOD_DAYS * period
+            price = int(rng.choice(FARES))
+            # Artificial demand response, not an estimated airline relationship.
+            mean_demand = (
+                10 * route_factor
+                - 0.0020 * (price - 10000)
+                - 0.0010 * (price - competitor_fare)
+                + 1.5 * is_weekend
+                + 0.05 * days_left
             )
-            expected_demand = float(np.clip(expected_demand, 0.5, 30))
-            latent_demand = int(rng.poisson(expected_demand))
+            latent_demand = int(rng.poisson(max(0.5, mean_demand)))
             observed_bookings = min(latent_demand, seats_left)
             rows.append({
                 "flight_id": flight_id,
@@ -54,189 +58,109 @@ def make_synthetic_data(n_flights: int = 350, snapshots: int = 5) -> pd.DataFram
     return pd.DataFrame(rows)
 
 
-# ============================================================================
-# 2. Train and check the demand model
-# ============================================================================
-def train_demand_model(data: pd.DataFrame):
-    """Train XGBoost using separate flights for training and testing."""
-    X, y, groups = data[FEATURES], data["latent_demand"], data["flight_id"]
-    splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
-    train_idx, test_idx = next(splitter.split(X, y, groups))
-    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+def train_xgboost(data):
+    """Hold out entire flights to avoid train/test flight overlap."""
+    x, y, groups = data[FEATURES], data["latent_demand"], data["flight_id"]
+    split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
+    train_idx, test_idx = next(split.split(x, y, groups))
     assert set(groups.iloc[train_idx]).isdisjoint(set(groups.iloc[test_idx]))
 
-    baseline = DummyRegressor(strategy="mean").fit(X_train, y_train)
     model = XGBRegressor(
+        n_estimators=120,
+        max_depth=3,
+        learning_rate=0.05,
         objective="reg:squarederror",
-        monotone_constraints=(0, 0, 0, 0, -1),  # demand should not rise with price
+        monotone_constraints={"price": -1},
         random_state=SEED,
         n_jobs=1,
     )
-    grid = GridSearchCV(
-        model,
-        param_grid={
-            "max_depth": [2, 3],
-            "n_estimators": [80, 140],
-            "learning_rate": [0.05, 0.1],
-        },
-        cv=GroupKFold(n_splits=3),
-        scoring="neg_mean_absolute_error",
-        n_jobs=1,
-    )
-    grid.fit(X_train, y_train, groups=groups.iloc[train_idx])
-    fitted = grid.best_estimator_
-
-    print("\nMODEL CHECK")
-    print(f"Synthetic rows: {len(data):,}; distinct flights: {data.flight_id.nunique()}")
-    print(f"Best hyperparameters: {grid.best_params_}")
-    print("Predicting demand from sample data")
-    for name, predictor in [("Mean baseline", baseline), ("XGBoost", fitted)]:
-        pred = np.maximum(0, predictor.predict(X_test))
-        print(f"{name:14s} MAE={mean_absolute_error(y_test, pred):.2f}  "
-              f"RMSE={np.sqrt(mean_squared_error(y_test, pred)):.2f}  "
-              f"R2={r2_score(y_test, pred):.3f}")
-    print("Prediction error by fare:")
-    predictions = np.maximum(0, fitted.predict(X_test))
-    for fare in CANDIDATE_FARES:
-        mask = X_test["price"].to_numpy() == fare
-        if mask.any():
-            print(f"  INR {fare:,}: MAE={mean_absolute_error(y_test.to_numpy()[mask], predictions[mask]):.2f} "
-                  f"({mask.sum()} observations)")
-    return fitted
+    model.fit(x.iloc[train_idx], y.iloc[train_idx])
+    predicted = np.maximum(0, model.predict(x.iloc[test_idx]))
+    actual = y.iloc[test_idx]
+    print("MODEL EVALUATION (SYNTHETIC LATENT DEMAND)")
+    print(f"Training rows: {len(train_idx)} | Test rows: {len(test_idx)}")
+    print(f"MAE: {mean_absolute_error(actual, predicted):.2f} bookings")
+    print(f"RMSE: {np.sqrt(mean_squared_error(actual, predicted)):.2f} bookings")
+    return model
 
 
 @dataclass(frozen=True)
 class FlightState:
-    days_left: int
-    seats_left: int
-    is_weekend: int
-    competitor_fare: float
+    days_left: int = 10
+    seats_left: int = 40
+    is_weekend: int = 1
+    competitor_fare: int = 10200
     current_fare: int = 10000
 
     def validate(self):
-        if self.days_left < 0 or self.seats_left < 0:
-            raise ValueError("days_left and seats_left must be nonnegative")
+        if not 5 <= self.days_left <= 25:
+            raise ValueError("Use days_left from 5 to 25, matching training snapshots")
+        if self.seats_left < 0:
+            raise ValueError("Remaining seats cannot be negative")
         if self.is_weekend not in (0, 1):
             raise ValueError("is_weekend must be 0 or 1")
-        if self.competitor_fare <= 0 or self.current_fare <= 0:
-            raise ValueError("fares must be positive")
+        if self.competitor_fare <= 0 or self.current_fare not in FARES:
+            raise ValueError("Invalid fare")
 
 
-# ============================================================================
-# 3. Predict bookings at each ticket price
-# ============================================================================
-def forecast_demand(model, flight: FlightState, fares=CANDIDATE_FARES):
+def recommend_fare(model, flight, candidate_fares=FARES):
+    """Discrete fare search, not GridSearchCV hyperparameter tuning."""
     flight.validate()
-    if not fares or any(p <= 0 for p in fares) or len(set(fares)) != len(fares):
-        raise ValueError("Candidate fares must be distinct positive values")
+    if not candidate_fares or len(set(candidate_fares)) != len(candidate_fares):
+        raise ValueError("Candidate fares must be nonempty and distinct")
+    if any(fare not in FARES for fare in candidate_fares):
+        raise ValueError("Candidate fares must belong to the permitted example set")
+    if flight.current_fare not in candidate_fares:
+        raise ValueError("Include current fare for a meaningful comparison")
+
     scenarios = pd.DataFrame([
-        {"days_left": flight.days_left, "seats_left": flight.seats_left,
-         "is_weekend": flight.is_weekend, "competitor_fare": flight.competitor_fare,
-         "price": p}
-        for p in fares
+        {
+            "days_left": flight.days_left,
+            "seats_left": flight.seats_left,
+            "is_weekend": flight.is_weekend,
+            "competitor_fare": flight.competitor_fare,
+            "price": fare,
+        }
+        for fare in candidate_fares
     ], columns=FEATURES)
-    scenarios["predicted_demand"] = np.maximum(0.0, model.predict(scenarios))
-    return scenarios
-
-
-# ============================================================================
-# 4. Compare prices and pick the best one
-# ============================================================================
-def illustrative_bid_price(flight: FlightState, capacity: int = 180) -> float:
-    """Estimate what saving a seat might be worth (example values only)."""
-    if capacity <= 0 or flight.seats_left > capacity:
-        raise ValueError("Capacity must be positive and >= remaining seats")
-    load_factor = 1 - flight.seats_left / capacity
-    return 8200 + 1400 * load_factor + (700 if flight.days_left <= 7 else 0)
-
-
-def optimize_fare(forecasts: pd.DataFrame, flight: FlightState,
-                  objective: str = "revenue", bid_price: float = 0.0):
-    """Compare the three fares using revenue or seat-adjusted value."""
-    flight.validate()
-    if objective not in ("revenue", "inventory_adjusted"):
-        raise ValueError("objective must be 'revenue' or 'inventory_adjusted'")
-    if not np.isfinite(bid_price) or bid_price < 0:
-        raise ValueError("bid_price must be finite and nonnegative")
-    result = forecasts.copy()
-    result["expected_sales"] = np.minimum(
-        result["predicted_demand"].clip(lower=0), flight.seats_left
+    scenarios["predicted_demand"] = np.maximum(0, model.predict(scenarios))
+    scenarios["expected_sales"] = np.minimum(
+        scenarios["predicted_demand"], flight.seats_left
     )
-    result["expected_revenue"] = result["price"] * result["expected_sales"]
-    result["inventory_adjusted_value"] = (
-        result["price"] - bid_price
-    ) * result["expected_sales"]
-    metric = "expected_revenue" if objective == "revenue" else "inventory_adjusted_value"
-    result["objective_score"] = result[metric]
-    result["is_current_fare"] = result["price"].eq(flight.current_fare)
-    result = result.sort_values(
-        ["objective_score", "is_current_fare", "price"],
+    scenarios["expected_revenue"] = scenarios["price"] * scenarios["expected_sales"]
+    # On equal revenue, keep the current fare; otherwise prefer the lower fare.
+    scenarios["keep_current"] = scenarios["price"].eq(flight.current_fare)
+    ranked = scenarios.sort_values(
+        ["expected_revenue", "keep_current", "price"],
         ascending=[False, False, True], kind="stable"
-    ).reset_index(drop=True)
-    chosen = int(result.iloc[0]["price"])
-    result["recommended"] = result["price"].eq(chosen)
-    return chosen, result.sort_values("price").reset_index(drop=True)
-
-
-# ============================================================================
-# 5. Show the result clearly
-# ============================================================================
-def show_decision(model, label: str, flight: FlightState):
-    print(f"\n{label}")
-    print("-" * len(label))
-    forecasts = forecast_demand(model, flight)
-    bid = illustrative_bid_price(flight)
-    revenue_choice, revenue_table = optimize_fare(forecasts, flight, "revenue")
-    adjusted_choice, adjusted_table = optimize_fare(
-        forecasts, flight, "inventory_adjusted", bid_price=bid
     )
-    display = revenue_table[["price", "predicted_demand", "expected_sales", "expected_revenue"]].copy()
-    display["seat_adjusted"] = adjusted_table["inventory_adjusted_value"]
-    print(f"Current: Rs {flight.current_fare:,} | Seats: {flight.seats_left} | "
-          f"Days left: {flight.days_left} | Competitor: Rs {flight.competitor_fare:,.0f}")
-    print(f"{'Fare':>9} {'Demand':>8} {'Sales':>8} {'Revenue':>13} {'Seat-adjusted':>15}")
-    for row in display.itertuples():
-        print(f"{row.price:>9,} {row.predicted_demand:>8.1f} "
-              f"{row.expected_sales:>8.1f} {row.expected_revenue:>13,.0f} "
-              f"{row.seat_adjusted:>15,.0f}")
-    print(f"Estimated seat value (example): Rs {bid:,.0f}")
-    for objective, choice, table in [
-        ("Immediate expected revenue", revenue_choice, revenue_table),
-        ("Inventory-adjusted value", adjusted_choice, adjusted_table),
-    ]:
-        winner = table.loc[table.price.eq(choice)].iloc[0]
-        current = table.loc[table.price.eq(flight.current_fare)].iloc[0]
-        action = "MAINTAIN" if choice == flight.current_fare else (
-            "INCREASE" if choice > flight.current_fare else "DECREASE"
-        )
-        gain = winner.objective_score - current.objective_score
-        print(f"{objective}: {action} to Rs {choice:,} "
-              f"(Rs {gain:,.0f} better than keeping Rs {flight.current_fare:,})")
-    print("The recommended fare has the highest score for that method.")
-    return revenue_choice, adjusted_choice
+    chosen = int(ranked.iloc[0]["price"])
+    scenarios["recommended"] = scenarios["price"].eq(chosen)
+    return chosen, scenarios.drop(columns="keep_current")
 
 
-# ============================================================================
-# 6. Try the main question and two other flight situations
-# ============================================================================
 def main():
-    print("AIRLINE TICKET PRICE RECOMMENDATION")
-    print("XGBoost predicts demand. A separate calculation chooses the fare.")
+    print("AIRLINE FARE RECOMMENDATION: XGBOOST + DISCRETE GRID SEARCH")
+    print("All data, demand relationships and results are synthetic.\n")
     data = make_synthetic_data()
-    model = train_demand_model(data)
-    scenarios = [
-        ("1. Main example", FlightState(7, 18, 1, 10200)),
-        ("2. Plenty of seats", FlightState(25, 100, 1, 10200)),
-        ("3. Very few seats", FlightState(5, 10, 1, 10200)),
-    ]
-    for label, flight in scenarios:
-        show_decision(model, label, flight)
-    print("\nREMEMBER")
-    print("XGBoost predicts demand; it does not pick the fare.")
-    print("Best means best of these three fares for the chosen goal.")
-    print("The data and seat values are examples, not real airline figures.")
-    print("Real pricing needs real data, business rules and testing.")
+    model = train_xgboost(data)
+    flight = FlightState()
+    chosen, table = recommend_fare(model, flight)
+    print("\nPRICING DECISION")
+    print(f"Current fare: Rs {flight.current_fare:,}")
+    print(f"Remaining seats: {flight.seats_left}; days until departure: {flight.days_left}")
+    print(f"Prediction horizon: next {PERIOD_DAYS} days")
+    print(table[["price", "predicted_demand", "expected_sales", "expected_revenue", "recommended"]].to_string(index=False, formatters={
+        "predicted_demand": "{:.2f}".format,
+        "expected_sales": "{:.2f}".format,
+        "expected_revenue": "{:,.0f}".format,
+    }))
+    action = "MAINTAIN" if chosen == flight.current_fare else (
+        "INCREASE" if chosen > flight.current_fare else "DECREASE"
+    )
+    print(f"\nRecommendation: {action} fare to Rs {chosen:,}")
+    print("This maximises estimated immediate revenue among the three candidate fares.")
+    print("It does not establish real-world revenue improvement or causal price response.")
 
 
 if __name__ == "__main__":
