@@ -1,16 +1,7 @@
-"""Educational airline pricing proof of concept.
-
-Synthetic, non-overlapping five-day booking periods provide training data.
-XGBoost predicts latent demand; a separate discrete search selects among
-Rs 9,000, Rs 10,000 and Rs 11,000 based on immediate expected revenue.
-No real airline outcomes or causal price effects are claimed.
-
-Install: pip install numpy pandas scikit-learn xgboost
-Run: python airline_price_recommendation.py
-"""
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
+from scipy.optimize import Bounds, LinearConstraint, milp
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.model_selection import GroupShuffleSplit
 from xgboost import XGBRegressor
@@ -48,9 +39,12 @@ def make_synthetic_data(n_flights=350, periods=5):
             latent_demand = int(rng.poisson(max(0.5, mean_demand)))
             observed_bookings = min(latent_demand, seats_left)
             rows.append({
-                "flight_id": flight_id, "days_left": days_left,
-                "seats_left": seats_left, "is_weekend": is_weekend,
-                "competitor_fare": competitor_fare, "price": price,
+                "flight_id": flight_id,
+                "days_left": days_left,
+                "seats_left": seats_left,
+                "is_weekend": is_weekend,
+                "competitor_fare": competitor_fare,
+                "price": price,
                 "latent_demand": latent_demand,
                 "observed_bookings": observed_bookings,
             })
@@ -65,9 +59,13 @@ def train_xgboost(data):
     train_idx, test_idx = next(split.split(x, y, groups))
     assert set(groups.iloc[train_idx]).isdisjoint(set(groups.iloc[test_idx]))
     model = XGBRegressor(
-        n_estimators=120, max_depth=3, learning_rate=0.05,
-        objective="reg:squarederror", monotone_constraints={"price": -1},
-        random_state=SEED, n_jobs=1,
+        n_estimators=120,
+        max_depth=3,
+        learning_rate=0.05,
+        objective="reg:squarederror",
+        monotone_constraints={"price": -1},
+        random_state=SEED,
+        n_jobs=1,
     )
     model.fit(x.iloc[train_idx], y.iloc[train_idx])
     actual = y.iloc[test_idx]
@@ -100,8 +98,33 @@ class FlightState:
             raise ValueError("Invalid fare")
 
 
+def solve_fare_milp(revenues, fares, current_fare, hold_tie_bonus=1e-6):
+    """Binary MILP selector: choose exactly one fare to maximize revenue."""
+    n = len(fares)
+    # Tiny tie-breaker keeps current_fare on exact ties, then lower fare.
+    weights = np.array(
+        [
+            rev
+            + (hold_tie_bonus if fare == current_fare else 0.0)
+            - (1e-9 * fare)
+            for rev, fare in zip(revenues, fares)
+        ],
+        dtype=float,
+    )
+    res = milp(
+        c=-weights,
+        integrality=np.ones(n),
+        bounds=Bounds(np.zeros(n), np.ones(n)),
+        constraints=LinearConstraint(np.ones((1, n)), lb=1.0, ub=1.0),
+    )
+    if not res.success or res.x is None:
+        raise RuntimeError(f"MILP failed: {res.message}")
+    chosen_idx = int(np.argmax(res.x))
+    return int(fares[chosen_idx])
+
+
 def recommend_fare(model, flight, candidate_fares=FARES):
-    """Exhaustive discrete fare search; not GridSearchCV tuning."""
+    """Forecast demand with XGBoost, then pick a fare via binary MILP."""
     flight.validate()
     if not candidate_fares or len(set(candidate_fares)) != len(candidate_fares):
         raise ValueError("Candidate fares must be nonempty and distinct")
@@ -109,46 +132,69 @@ def recommend_fare(model, flight, candidate_fares=FARES):
         raise ValueError("Candidate fares must belong to the permitted example set")
     if flight.current_fare not in candidate_fares:
         raise ValueError("Include current fare for a meaningful comparison")
-    scenarios = pd.DataFrame([
-        {"days_left": flight.days_left, "seats_left": flight.seats_left,
-         "is_weekend": flight.is_weekend, "competitor_fare": flight.competitor_fare,
-         "price": fare}
-        for fare in candidate_fares
-    ], columns=FEATURES)
-    scenarios["predicted_demand"] = np.maximum(0, model.predict(scenarios))
+
+    scenarios = pd.DataFrame(
+        [
+            {
+                "days_left": flight.days_left,
+                "seats_left": flight.seats_left,
+                "is_weekend": flight.is_weekend,
+                "competitor_fare": flight.competitor_fare,
+                "price": fare,
+            }
+            for fare in candidate_fares
+        ],
+        columns=FEATURES,
+    )
+    scenarios["predicted_demand"] = np.maximum(0.0, model.predict(scenarios))
     scenarios["expected_sales"] = np.minimum(
         scenarios["predicted_demand"], flight.seats_left
     )
     scenarios["expected_revenue"] = scenarios["price"] * scenarios["expected_sales"]
-    scenarios["keep_current"] = scenarios["price"].eq(flight.current_fare)
-    ranked = scenarios.sort_values(
-        ["expected_revenue", "keep_current", "price"],
-        ascending=[False, False, True], kind="stable"
+
+    chosen = solve_fare_milp(
+        revenues=scenarios["expected_revenue"].to_numpy(dtype=float),
+        fares=candidate_fares,
+        current_fare=flight.current_fare,
     )
-    chosen = int(ranked.iloc[0]["price"])
     scenarios["recommended"] = scenarios["price"].eq(chosen)
-    return chosen, scenarios.drop(columns="keep_current")
+    return chosen, scenarios
 
 
 def main():
-    print("AIRLINE FARE RECOMMENDATION: XGBOOST + DISCRETE GRID SEARCH")
+    print("AIRLINE FARE RECOMMENDATION: XGBOOST + MILP FARE SEARCH")
     print("All data, demand relationships and results are synthetic.\n")
     data = make_synthetic_data()
     model = train_xgboost(data)
     flight = FlightState()
     chosen, table = recommend_fare(model, flight)
+
     print("\nPRICING DECISION")
     print(f"Current fare: Rs {flight.current_fare:,}")
     print(f"Remaining seats: {flight.seats_left}; days until departure: {flight.days_left}")
     print(f"Prediction horizon: next {PERIOD_DAYS} days")
-    print(table[["price", "predicted_demand", "expected_sales", "expected_revenue", "recommended"]].to_string(
-        index=False, formatters={
-            "predicted_demand": "{:.2f}".format,
-            "expected_sales": "{:.2f}".format,
-            "expected_revenue": "{:,.0f}".format,
-        }))
-    action = "MAINTAIN" if chosen == flight.current_fare else (
-        "INCREASE" if chosen > flight.current_fare else "DECREASE"
+    print(
+        table[
+            [
+                "price",
+                "predicted_demand",
+                "expected_sales",
+                "expected_revenue",
+                "recommended",
+            ]
+        ].to_string(
+            index=False,
+            formatters={
+                "predicted_demand": "{:.2f}".format,
+                "expected_sales": "{:.2f}".format,
+                "expected_revenue": "{:,.0f}".format,
+            },
+        )
+    )
+    action = (
+        "MAINTAIN"
+        if chosen == flight.current_fare
+        else ("INCREASE" if chosen > flight.current_fare else "DECREASE")
     )
     print(f"\nRecommendation: {action} fare to Rs {chosen:,}")
     print("This maximises estimated immediate revenue among the evaluated fares.")
